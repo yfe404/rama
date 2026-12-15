@@ -448,8 +448,9 @@ where
                     .context("TlsConnector(tunnel): build connector configuration")
             })?;
 
-        let (stream, negotiated_params) =
-            handshake(connector_data, conn).await.map_err(|error| {
+        let (stream, negotiated_params) = handshake_for_phase(connector_data, conn, "proxy")
+            .await
+            .map_err(|error| {
                 ConnectionError::transport(error, ConnectionErrorKind::Protocol)
                     .context("TlsConnector(tunnel): TLS handshake")
             })?;
@@ -847,6 +848,17 @@ async fn handshake<T>(
 where
     T: Io + Unpin + ExtensionsRef,
 {
+    handshake_for_phase(configuration, stream, "destination").await
+}
+
+async fn handshake_for_phase<T>(
+    configuration: TlsConnectorData,
+    stream: T,
+    phase: &'static str,
+) -> Result<(SslStream<T>, NegotiatedTlsParameters), BoxError>
+where
+    T: Io + Unpin + ExtensionsRef,
+{
     let handshake = async {
         let metadata = HandshakeMetadata::from(&configuration);
         // High-level connectors always resolve an identity. Treat its absence as
@@ -900,7 +912,15 @@ where
                     TlsConnectError::Builder(error) => error.context("tls connect builder error"),
                     TlsConnectError::Handshake { error, server_name } => {
                         let maybe_ssl_code = error.code();
-                        if let Some(io_err) = error.as_io_error() {
+                        let diagnostic = super::TlsHandshakeFailure::observe(
+                            error.ssl(),
+                            phase,
+                            &server_name
+                                .as_ref()
+                                .map(ToString::to_string)
+                                .unwrap_or_default(),
+                        );
+                        let cause = if let Some(io_err) = error.as_io_error() {
                             BoxError::from(format!(
                                 "boring ssl connector (connect): with io error: {io_err}"
                             ))
@@ -917,7 +937,8 @@ where
                             )
                             .context_debug_field("server_identity", server_name)
                             .context_debug_field("code", maybe_ssl_code)
-                        }
+                        };
+                        diagnostic.with_cause(cause)
                     }
                 });
             }
@@ -2141,6 +2162,137 @@ mod tests {
                     );
                     assert!(!connection.contains::<TargetHttpVersion>());
                 }
+            }
+        }
+    }
+
+    /// Both connector phases keep valid peers accepted and invalid peers refused.
+    #[tokio::test]
+    async fn handshake_diagnostics_preserve_acceptance_and_refusal_for_both_phases() {
+        for phase in ["destination", "proxy"] {
+            let mut expired = LeafCertRequest::default();
+            expired.config.validity = rama_crypto::cert::CertificateValidity::new(
+                Duration::from_secs(1),
+                Duration::from_hours(48),
+            );
+            // The issuer's validity has to contain the expired leaf's.
+            let expired_issuer = SelfSignedCaConfig {
+                validity: rama_crypto::cert::CertificateValidity::new(
+                    Duration::from_hours(90 * 24),
+                    Duration::from_hours(72),
+                ),
+                ..SelfSignedCaConfig::default()
+            };
+            let cases = [
+                (
+                    GeneratedServerAuthConfig::GeneratedCa {
+                        ca: expired_issuer,
+                        leaf: expired,
+                    },
+                    "localhost",
+                    true,
+                    Some("certificate has expired"),
+                ),
+                (
+                    GeneratedServerAuthConfig::default(),
+                    "elsewhere.test",
+                    true,
+                    Some("Hostname mismatch"),
+                ),
+                (
+                    GeneratedServerAuthConfig::default(),
+                    "localhost",
+                    false,
+                    Some("self signed certificate in certificate chain"),
+                ),
+            ];
+            for (auth, server_name, trusted, reason) in cases.into_iter().chain([(
+                GeneratedServerAuthConfig::default(),
+                "localhost",
+                true,
+                None,
+            )]) {
+                let (cert_chain, private_key) = generate_server_auth(auth).expect("server auth");
+                let trust_anchor = cert_chain.last().expect("trust anchor").clone();
+                let server = crate::server::TlsAcceptorLayer::new(
+                    TlsServerConfig::new().with_single_cert(ServerAuthData {
+                        cert_chain,
+                        private_key,
+                        ocsp: None,
+                    }),
+                )
+                .into_layer(EchoService::new());
+                let host = Host::try_from(server_name).expect("host");
+                let mut base = TlsClientConfig::new().with_server_name(host.clone());
+                if trusted {
+                    base = base
+                        .try_with_server_trust_anchors([trust_anchor])
+                        .expect("trust anchor");
+                }
+                let (client_io, server_io) = tokio::io::duplex(kib(64));
+                let server_task =
+                    tokio::spawn(async move { server.serve(ServiceInput::new(server_io)).await });
+                let client_io = Arc::new(tokio::sync::Mutex::new(Some(client_io)));
+                let transport = service_fn(move |input: ConnectRequest| {
+                    let client_io = client_io.clone();
+                    async move {
+                        let conn =
+                            ServiceInput::new(client_io.lock().await.take().expect("one dial"));
+                        Ok::<_, ConnectionError>(EstablishedClientConnection { input, conn })
+                    }
+                });
+                let input = ConnectRequest::new(HostWithPort::new(host.clone(), 443));
+                input.extensions().insert(TlsTunnel {
+                    server_identity: Some(host),
+                    application_protocol: Some(Protocol::HTTPS),
+                    alpn: None,
+                });
+                let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+                    if phase == "proxy" {
+                        TlsConnector::tunnel(transport, None)
+                            .with_base_config(base)
+                            .serve(input)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        TlsConnector::secure(transport)
+                            .with_base_config(base)
+                            .serve(input)
+                            .await
+                            .map(|_| ())
+                    }
+                })
+                .await
+                .expect("handshake timeout");
+                if reason.is_none() {
+                    outcome.expect("a valid certificate must stay accepted");
+                    server_task.abort();
+                    continue;
+                }
+                let error = outcome.expect_err("an invalid certificate must stay refused");
+                let rendered = format!("{error:?}");
+                // The field holds the library's own fixed text: no name, no request data.
+                let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+                let diagnostic = loop {
+                    let cause = current.expect("typed TLS failure");
+                    if let Some(value) = cause.downcast_ref::<super::super::TlsHandshakeFailure>() {
+                        break value;
+                    }
+                    current = cause.source();
+                };
+                assert_eq!(diagnostic.phase, phase);
+                assert_eq!(diagnostic.expected_host, server_name);
+                assert_eq!(diagnostic.verify_text.as_deref(), reason);
+                assert_ne!(diagnostic.verify_code, Some(0));
+                let leaf = diagnostic.leaf.as_ref().expect("presented leaf metadata");
+                assert_eq!(leaf.sha256.as_ref().expect("digest").len(), 64);
+                assert!(!leaf.subject.is_empty());
+                assert!(!leaf.issuer.is_empty());
+                assert!(!leaf.not_before.is_empty());
+                assert!(!leaf.not_after.is_empty());
+                assert!(diagnostic.chain.len() <= 6);
+                assert!(!rendered.contains("PRIVATE KEY"));
+                server_task.abort();
             }
         }
     }

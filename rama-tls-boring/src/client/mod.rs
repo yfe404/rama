@@ -8,6 +8,9 @@ pub use tls_stream_auto::AutoTlsStream;
 
 pub use rama_boring_tokio::SslStream as BoringTlsStream;
 
+mod failure;
+pub use failure::{PeerCertificateMetadata, TlsHandshakeFailure};
+
 mod connector;
 #[doc(inline)]
 pub use connector::{
