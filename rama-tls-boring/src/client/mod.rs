@@ -48,6 +48,10 @@ mod server_answer;
 #[doc(inline)]
 pub use server_answer::{AnswerMirror, ServerAnswerRecorder};
 
+mod issuer_fetch;
+#[doc(inline)]
+pub use issuer_fetch::{IssuerFetchFuture, TlsServerIssuerFetcher};
+
 mod connector_data;
 #[doc(inline)]
 pub use connector_data::{

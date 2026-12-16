@@ -5522,6 +5522,7 @@ dependencies = [
  "parking_lot",
  "pin-project-lite",
  "rama-boring",
+ "rama-boring-sys",
  "rama-boring-tokio",
  "rama-core",
  "rama-crypto",

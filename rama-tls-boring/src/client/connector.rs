@@ -646,6 +646,9 @@ impl<S, K> TlsConnector<S, K> {
 
         let config = BoringTlsConnectorConfig::from_extensions(&extensions);
         let mut data = self.build_connector_data(config)?;
+        data.issuer_fetcher = extensions
+            .get_ref::<super::TlsServerIssuerFetcher>()
+            .cloned();
 
         // A configured server identity overrides the transport host.
         if data.server_name.is_none() {

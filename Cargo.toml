@@ -190,6 +190,7 @@ quote = "1.0"
 radix_trie = "0.3"
 rama = { version = "0.5.0", path = ".", default-features = false }
 rama-boring = { version = "0.6.20", default-features = false }
+rama-boring-sys = { version = "0.6.20", default-features = false }
 rama-boring-tokio = { version = "0.6.20", default-features = false }
 rama-core = { version = "0.5.0", path = "./rama-core", default-features = false }
 rama-crypto = { version = "0.5.0", path = "./rama-crypto", default-features = false }

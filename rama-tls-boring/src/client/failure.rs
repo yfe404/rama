@@ -4,7 +4,7 @@ use std::{error::Error, fmt};
 use rama_boring::{
     hash::MessageDigest,
     ssl::SslRef,
-    x509::{X509NameRef, X509Ref},
+    x509::{X509NameRef, X509Ref, X509VerifyError},
 };
 use rama_boring_tokio::SslErrorStack;
 use rama_core::error::{BoxError, BoxErrorExt as _};
@@ -33,8 +33,13 @@ pub struct TlsHandshakeFailure {
 }
 
 impl TlsHandshakeFailure {
-    pub(super) fn observe(ssl: Option<&SslRef>, phase: &'static str, host: &str) -> Self {
-        let verify = ssl.map(|ssl| ssl.verify_result());
+    pub(crate) fn observe(ssl: Option<&SslRef>, phase: &'static str, host: &str) -> Self {
+        let verify = ssl.map(|ssl| match ssl.verify_result() {
+            Err(error) if error == X509VerifyError::APPLICATION_VERIFICATION => {
+                Err(super::issuer_fetch::refused_chain_error(ssl).unwrap_or(error))
+            }
+            result => result,
+        });
         let peer = ssl.and_then(SslRef::peer_certificate);
         let chain = ssl.and_then(SslRef::peer_cert_chain);
         Self {

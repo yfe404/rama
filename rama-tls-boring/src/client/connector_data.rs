@@ -3,6 +3,7 @@ use crate::certificate_compression::{
     native_certificate_compression,
 };
 use crate::client::config::{BoringExtensionPresence, BoringTlsConnectorConfig};
+use crate::client::issuer_fetch::TlsServerIssuerFetcher;
 use crate::client::server_answer::ServerAnswerRecorder;
 use crate::client::session::{
     self, SessionStore, TlsClientSession, TlsClientSessionKey, TlsClientSessionStore,
@@ -61,6 +62,8 @@ pub struct TlsConnectorData {
     pub server_name: Option<Host>,
     pub server_verify_mode: ServerVerifyMode,
     pub server_cert_pins: Option<TlsServerCertPins>,
+    /// Finds a missing intermediate during verification; see [`TlsServerIssuerFetcher`].
+    pub issuer_fetcher: Option<TlsServerIssuerFetcher>,
     pub(super) client_handshake: ClientHandshake,
     remembers_sessions: bool,
     session_store: Option<SessionStore>,
@@ -359,6 +362,7 @@ impl TlsConnectorContext {
             server_name: self.options.server_name.clone(),
             server_verify_mode: self.options.server_verify_mode,
             server_cert_pins: self.options.server_cert_pins.clone(),
+            issuer_fetcher: None,
             client_handshake: self.options.client_handshake,
             remembers_sessions: self.options.remembers_sessions,
             session_store: self.options.session_store.clone(),
@@ -376,12 +380,22 @@ impl TlsConnectorData {
                 "server identity required when server verification is enabled",
             ));
         }
-        super::connector::configure_server_cert_pins(
-            &mut self.config,
-            self.server_verify_mode,
-            self.server_cert_pins,
-            self.server_name.as_ref(),
-        );
+        match self.issuer_fetcher {
+            Some(fetcher) if self.server_verify_mode == ServerVerifyMode::Auto => {
+                super::issuer_fetch::configure_issuer_fetch(
+                    &mut self.config,
+                    fetcher,
+                    self.server_cert_pins,
+                    self.server_name.clone(),
+                );
+            }
+            _ => super::connector::configure_server_cert_pins(
+                &mut self.config,
+                self.server_verify_mode,
+                self.server_cert_pins,
+                self.server_name.as_ref(),
+            ),
+        }
         let identity = self
             .server_name
             .as_ref()
@@ -429,6 +443,7 @@ impl std::fmt::Debug for TlsConnectorData {
             .field("server_name", &self.server_name)
             .field("server_verify_mode", &self.server_verify_mode)
             .field("has_server_cert_pins", &self.server_cert_pins.is_some())
+            .field("has_issuer_fetcher", &self.issuer_fetcher.is_some())
             .field("resumes_sessions", &self.resumes_sessions())
             .finish()
     }
