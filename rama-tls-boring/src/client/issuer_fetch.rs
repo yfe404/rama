@@ -9,7 +9,7 @@ use rama_boring::{
     x509::{X509, X509StoreContext, X509VerifyError},
 };
 use rama_boring_sys as ffi;
-use rama_core::{extensions::Extension, telemetry::tracing};
+use rama_core::extensions::Extension;
 use rama_crypto::pki_types::CertificateDer;
 use rama_net::address::Host;
 use rama_tls::client::{TlsServerCertPinCheck, TlsServerCertPins};
@@ -86,10 +86,6 @@ pub(super) fn configure_issuer_fetch(
                     return Err(refuse(ssl, error));
                 }
                 if verify_chain(ssl, &leaf, &extra).is_err() {
-                    tracing::debug!(
-                        ?server_name,
-                        "boring connector: fetched issuer did not complete the chain"
-                    );
                     return Err(refuse(ssl, error));
                 }
                 check_pins(&leaf, pins.as_ref(), server_name.as_ref())
@@ -165,8 +161,7 @@ fn verify_chain(ssl: &mut SslRef, leaf: &X509, extra: &[X509]) -> Result<(), Unv
     }
 }
 
-fn internal_error(error: &ErrorStack) -> Unverified {
-    tracing::debug!(%error, "boring connector: issuer re-verification could not run");
+fn internal_error(_error: &ErrorStack) -> Unverified {
     Unverified::Other(X509VerifyError::APPLICATION_VERIFICATION)
 }
 
@@ -178,19 +173,12 @@ fn check_pins(
     let Some(pins) = pins else {
         return Ok(());
     };
-    let der = leaf.to_der().map_err(|error| {
-        tracing::debug!(%error, "boring connector: leaf could not be encoded for pins");
-        SslAlert::BAD_CERTIFICATE
-    })?;
+    let Ok(der) = leaf.to_der() else {
+        return Err(SslAlert::BAD_CERTIFICATE);
+    };
     match pins.check(server_name, &CertificateDer::from(der)) {
         TlsServerCertPinCheck::Matched | TlsServerCertPinCheck::NotApplicable => Ok(()),
-        TlsServerCertPinCheck::Mismatched => {
-            tracing::debug!(
-                ?server_name,
-                "boring connector: server certificate pin mismatch"
-            );
-            Err(SslAlert::BAD_CERTIFICATE)
-        }
+        TlsServerCertPinCheck::Mismatched => Err(SslAlert::BAD_CERTIFICATE),
     }
 }
 
